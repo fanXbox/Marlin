@@ -333,7 +333,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
    *
    * @return true on success
    */
-  static bool SDIO_ReadWriteBlock_DMA(uint32_t block, const uint8_t *src, uint8_t *dst) {
+  static bool SDIO_ReadWriteBlock_DMA(uint32_t block, const uint8_t *src, uint8_t *dst, const uint32_t count=1) {
     if (HAL_SD_GetCardState(&hsd) != HAL_SD_CARD_TRANSFER) return false;
 
     hal.watchdog_refresh();
@@ -342,7 +342,7 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
     if (src) {
       hdma_sdio.Init.Direction = DMA_MEMORY_TO_PERIPH;
       HAL_DMA_Init(&hdma_sdio);
-      ret = HAL_SD_WriteBlocks_DMA(&hsd, (uint8_t*)src, block, 1);
+      ret = HAL_SD_WriteBlocks_DMA(&hsd, (uint8_t*)src, block, count);
     }
     else {
       hdma_sdio.Init.Direction = DMA_PERIPH_TO_MEMORY;
@@ -356,10 +356,10 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
       return false;
     }
 
-    millis_t timeout = millis() + SD_TIMEOUT;
+    MTimeout24 timeout(SD_TIMEOUT);
     // Wait the transfer
     while (hsd.State != HAL_SD_STATE_READY) {
-      if (ELAPSED(millis(), timeout)) {
+      if (timeout.elapsed()) {
         HAL_DMA_Abort_IT(&hdma_sdio);
         HAL_DMA_DeInit(&hdma_sdio);
         return false;
@@ -372,8 +372,8 @@ void HAL_SD_MspInit(SD_HandleTypeDef *hsd) {
     HAL_DMA_Abort_IT(&hdma_sdio);
     HAL_DMA_DeInit(&hdma_sdio);
 
-    timeout = millis() + SD_TIMEOUT;
-    while (HAL_SD_GetCardState(&hsd) != HAL_SD_CARD_TRANSFER) if (ELAPSED(millis(), timeout)) return false;
+    timeout.start(SD_TIMEOUT);
+    while (HAL_SD_GetCardState(&hsd) != HAL_SD_CARD_TRANSFER) if (timeout.elapsed()) return false;
 
     // The HAL also sets State=READY when a transfer is aborted on error
     // (e.g., RX overrun, data CRC fail, data timeout). Without this check a
@@ -460,6 +460,41 @@ bool SDIO_WriteBlock(uint32_t block, const uint8_t *src) {
 
   #endif
 }
+
+#if HAS_SD_WRITE_BLOCKS
+
+// Write 'count' blocks in a row with one command
+bool SDIO_WriteBlocks(uint32_t block, const uint8_t *src, uint32_t count) {
+  #ifdef SDIO_FOR_STM32H7
+
+    uint32_t timeout = HAL_GetTick() + SD_TIMEOUT;
+
+    while (HAL_SD_GetCardState(&hsd) != HAL_SD_CARD_TRANSFER)
+      if (HAL_GetTick() >= timeout) return false;
+
+    waitingTxCplt = 1;
+    if (HAL_SD_WriteBlocks_DMA(&hsd, (uint8_t*)src, block, count) != HAL_OK)
+      return false;
+
+    timeout = HAL_GetTick() + SD_TIMEOUT;
+    while (waitingTxCplt)
+      if (HAL_GetTick() >= timeout) return false;
+
+    return true;
+
+  #else
+
+    uint8_t retries = SDIO_READ_RETRIES;
+    while (retries--) {
+      if (SDIO_ReadWriteBlock_DMA(block, src, nullptr, count)) return true;
+      delay(10);
+    }
+    return false;
+
+  #endif
+}
+
+#endif // HAS_SD_WRITE_BLOCKS
 
 bool SDIO_IsReady() {
   return hsd.State == HAL_SD_STATE_READY;

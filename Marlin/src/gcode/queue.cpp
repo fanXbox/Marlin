@@ -64,7 +64,7 @@ GCodeQueue::SerialState GCodeQueue::serial_state[NUM_SERIAL] = { 0 };
 GCodeQueue::RingBuffer GCodeQueue::ring_buffer = { 0 };
 
 #if NO_TIMEOUTS > 0
-  static millis_t last_command_time = 0;
+  static MTimeout last_command_timer(NO_TIMEOUTS, 0); // Restarted by each command
 #endif
 
 /**
@@ -80,8 +80,7 @@ GCodeQueue::RingBuffer GCodeQueue::ring_buffer = { 0 };
            GCodeQueue::command_buffer_empty_at = 0,
            GCodeQueue::planner_buffer_empty_at = 0;
 
-  uint8_t GCodeQueue::auto_buffer_report_interval;
-  millis_t GCodeQueue::next_buffer_report_ms;
+  MSeconds GCodeQueue::buffer_report_timer;
 #endif
 
 /**
@@ -98,6 +97,10 @@ PGM_P GCodeQueue::injected_commands_P; // = nullptr
  * Injected SRAM Commands
  */
 char GCodeQueue::injected_commands[64]; // = { 0 }
+
+#if HAS_MEDIA_SUBCALLS
+  bool GCodeQueue::sd_subcall_pending; // = false
+#endif
 
 /**
  * Commit the accumulated G-code command to the ring buffer,
@@ -260,7 +263,7 @@ void GCodeQueue::enqueue_now_P(PGM_P const pgcode) {
 void GCodeQueue::RingBuffer::ok_to_send() {
   #if NO_TIMEOUTS > 0
     // Start counting from the last command's execution
-    last_command_time = millis();
+    last_command_timer.start(NO_TIMEOUTS);
   #endif
   CommandLine &command = commands[index_r];
   #if HAS_MULTI_SERIAL
@@ -446,9 +449,9 @@ void GCodeQueue::get_serial_commands() {
   // send "wait" to indicate Marlin is still waiting.
   #if NO_TIMEOUTS > 0
     const millis_t ms = millis();
-    if (ring_buffer.empty() && !any_serial_data_available() && ELAPSED(ms, last_command_time, NO_TIMEOUTS)) {
+    if (ring_buffer.empty() && !any_serial_data_available() && last_command_timer.elapsed(ms)) {
       SERIAL_ECHOLNPGM(STR_WAIT);
-      last_command_time = ms;
+      last_command_timer.start(NO_TIMEOUTS, ms);
     }
   #endif
 
@@ -563,7 +566,7 @@ void GCodeQueue::get_serial_commands() {
         }
 
         #if NO_TIMEOUTS > 0
-          last_command_time = ms;
+          last_command_timer.start(NO_TIMEOUTS, ms);
         #endif
 
         // Add the command to the queue
@@ -591,6 +594,9 @@ void GCodeQueue::get_serial_commands() {
     static uint8_t sd_input_state = PS_NORMAL;
     // Get commands if there are more in the file
     if (!card.isStillFetching() || !card.isInserted()) return;
+
+    // Don't read past an M32 that hasn't run yet
+    if (TERN0(HAS_MEDIA_SUBCALLS, sd_subcall_pending)) return;
 
     #if HAS_SD_DETECT
       // Abort print if SD card was removed mid-print
@@ -660,6 +666,12 @@ void GCodeQueue::get_serial_commands() {
               card.pauseSDPrint();
           #endif
 
+          // M32 changes the file being read, so hold off reading more lines until it runs
+          #if HAS_MEDIA_SUBCALLS
+            if (command.buffer[0] == 'M' && command.buffer[1] == '3' && command.buffer[2] == '2' && !NUMERIC(command.buffer[3]))
+              sd_subcall_pending = true;
+          #endif
+
           // Put the new command into the buffer (no "ok" sent)
           ring_buffer.commit_command(true);
 
@@ -672,6 +684,8 @@ void GCodeQueue::get_serial_commands() {
           card.fileHasFinished();
           TERN_(CREALITY_RTS, RTS_FileHasFinished());
         }
+
+        if (TERN0(HAS_MEDIA_SUBCALLS, sd_subcall_pending)) break;
       }
       else {
         process_stream_char(sd_char, sd_input_state, command.buffer, sd_count);
@@ -800,8 +814,8 @@ void GCodeQueue::advance() {
       NOLESS(max_planner_buffer_empty_duration, planner_buffer_empty_duration); // if it's longer than the currently tracked max duration, replace it
     }
 
-    if (auto_buffer_report_interval && ELAPSED(ms, next_buffer_report_ms)) {
-      next_buffer_report_ms = ms + 1000UL * auto_buffer_report_interval;
+    if (buffer_report_timer.expiring(ms)) {
+      buffer_report_timer.prime(ms);
       PORT_REDIRECT(SerialMask::All);
       report_buffer_statistics();
       PORT_RESTORE();
